@@ -19,6 +19,23 @@ install_claude_code() {
   return 0
 }
 
+item name=gh \
+  desc="GitHub CLI via mise — pull requests, CI checks and releases from the terminal (agents use it for PRs)" \
+  check='command -v gh' version='gh --version | head -1' method=mise \
+  home="~/.local/share/mise/installs/gh:binary|$DEV_CONFIG_DIR/mise.toml:+ gh entry|~/.config/gh:hosts.yml with the login token (written by gh auth login)" \
+  shell='mise shims:gh' \
+  network='github.com/cli/cli releases via mise; gh auth login reaches github.com' system='' apps='' receipt='' \
+  purge='mise unuse --global --no-prune gh; mise uninstall --all gh; rm -rf "$HOME/.config/gh"' \
+  manual='mise use --global gh@latest && gh auth login' \
+  alt='brew install gh (Homebrew-managed instead of mise)' \
+  install=install_gh
+install_gh() {
+  have mise || { err "mise missing — run: dev install mise"; return 1; }
+  run mise use --global --yes gh@latest || return 1
+  have gh && ! gh auth status >/dev/null 2>&1 && warn "not logged in yet — run: gh auth login"
+  return 0
+}
+
 item name=codex \
   desc="OpenAI Codex CLI — Rust binary via the standalone installer, no Node" \
   check='command -v codex' version='codex --version' method=script \
