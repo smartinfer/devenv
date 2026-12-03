@@ -41,6 +41,9 @@ COMMANDS
   plan [targets]         Full disclosure of what an install would change.
                          No prompts, no writes.
   install [targets]      Check, disclose, prompt per item, then install.
+  update [targets]       Upgrade installed items in place, keeping their
+                         config and credentials. Items without an update
+                         method are skipped, never purged.
   clean-install <target> Purge, then install.
   status [--commands]    Overview + deferred/failed items and how to fix them.
                          --commands prints copy-pasteable install commands.
@@ -70,19 +73,37 @@ PER-ITEM PROMPT
   [d]etails   method, check expression, manual instructions, alternatives
   [q]uit      stop here
 
-FILES
-  ~/.zshenv      -> devenv/shell/env.zsh          environment only
-  ~/.zprofile    -> devenv/shell/path.zsh         login-shell PATH
-  ~/.zshrc       -> devenv/shell/interactive.zsh  hooks and aliases
-  state/         registry.tsv, deferred.tsv, logs/   (gitignored)
+UPDATE PROMPT
+  [u]pdate    run the item's update command now
+  [s]kip      leave this item at its current version
+  [q]uit      stop here
 
-Detach completely: remove the three marked blocks from your dotfiles and
-delete this directory. Everything else lives under ~/.local or one
-dot-directory per language manager.
+  Shows the current version, network source, and exact command first.
+  Only installed items with an update= method are offered; the rest are
+  skipped, never purged. `dev install` leaves installed items alone, and
+  `dev clean-install` can delete config and credentials — use update.
+
+FILES
+  Generated shell files follow the login shell — run `dev platform` to see
+  which family is active, and `dev doctor` for what is wired where.
+
+    zsh    ~/.zshenv   -> shell/env.zsh          environment only
+           ~/.zprofile -> shell/path.zsh         login-shell PATH
+           ~/.zshrc    -> shell/interactive.zsh  hooks and aliases
+
+    bash   ~/.profile  -> shell/env.sh           env + PATH for the session
+           ~/.bashrc   -> shell/env.sh           and again for non-login shells
+                       -> shell/interactive.sh   hooks and aliases
+
+  state/   registry.tsv, deferred.tsv, logs/   (gitignored)
+
+Detach completely: remove the marked blocks from your dotfiles and delete
+this directory. Everything else lives under ~/.local or one dot-directory
+per language manager.
 HELP
 }
 
-cmd_platform() { platform_label; echo; }
+cmd_platform() { printf '%s · %s\n' "$(platform_label)" "$(shell_label)"; }
 
 # ---------------------------------------------------------------------------
 # target resolution
@@ -231,6 +252,70 @@ cmd_install() {
   return 0
 }
 
+# ---------------------------------------------------------------------------
+# update
+# ---------------------------------------------------------------------------
+cmd_update() {
+  local explicit=0; [ $# -gt 0 ] && explicit=1
+  local names n st cmd before after ans
+  local n_done=0 n_skip=0 n_none=0 n_fail=0
+  names=$(resolve_targets "$@")
+  [ -n "$names" ] || { warn "nothing to update"; return 1; }
+
+  for n in $names; do
+    st=$(item_state "$n")
+    if [ "$st" != "ok" ]; then
+      [ $explicit = 1 ] && warn "$n is not installed ($st) — run: dev install $n"
+      continue
+    fi
+    cmd=$(item_get "$n" update)
+    if [ -z "$cmd" ]; then
+      n_none=$((n_none+1))
+      if [ $explicit = 1 ]; then
+        warn "$n has no in-place update method; use its own manager"
+        local man; man=$(item_get "$n" manual)
+        [ -n "$man" ] && dim "  manual: $man"
+      fi
+      continue
+    fi
+
+    before=$(item_version_str "$n")
+    say "$n"
+    inf "current : $before"
+    inf "network : $(item_get "$n" network)"
+    inf "command : $cmd"
+    ans=$(prompt_update "$n")
+    case "$ans" in
+      q) inf "stopped"; break ;;
+      s) inf "skipped"; n_skip=$((n_skip+1)); continue ;;
+    esac
+    if [ "$OPT_DRYRUN" = "1" ]; then
+      inf "(dry-run) would run: $cmd"; continue
+    fi
+
+    inf "updating…"
+    if runsh "$cmd"; then
+      hash -r 2>/dev/null
+      if eval "$(item_get "$n" check)" >/dev/null 2>&1; then
+        after=$(item_version_str "$n")
+        registry_has "$n" && registry_add "$n"
+        if [ "$before" = "$after" ]; then ok "$n already current ($after)"
+        else ok "$n updated $before → $after"; fi
+        n_done=$((n_done+1))
+      else
+        err "$n update reported success but its check now fails"; n_fail=$((n_fail+1))
+      fi
+    else
+      err "$n update failed — see: dev log"; n_fail=$((n_fail+1))
+    fi
+  done
+
+  say "Summary"
+  inf "updated $n_done · skipped $n_skip · no update method $n_none · failed $n_fail"
+  [ -n "$LOGFILE" ] && dim "log: $LOGFILE"
+  return 0
+}
+
 cmd_clean_install() {
   [ $# -gt 0 ] || die "clean-install needs a target"
   local names n
@@ -242,16 +327,6 @@ cmd_clean_install() {
 # ---------------------------------------------------------------------------
 # purge
 # ---------------------------------------------------------------------------
-devenv_unwire_shell() {
-  local f
-  for f in .zshenv .zprofile .zshrc .bashrc .profile .bash_profile; do
-    [ -f "$HOME/$f" ] || continue
-    local t; t=$(mktemp)
-    awk '/# >>> devenv >>>/{s=1} !s{print} /# <<< devenv <<</{s=0}' "$HOME/$f" > "$t" && mv "$t" "$HOME/$f"
-    ok "unwired $f"
-  done
-}
-
 purge_one() {
   local n="$1" p
   p=$(tsv_field "$REGISTRY" "$n" 6)
@@ -311,7 +386,7 @@ cmd_status() {
   say "devenv $VERSION"
   inf "root   : $DEV_ROOT"
   inf "git    : $(cd "$DEV_ROOT" 2>/dev/null && git rev-parse --short HEAD 2>/dev/null || echo 'not a repo')"
-  inf "system : $(sw_vers -productVersion 2>/dev/null || uname -sr) · $(uname -m) · ${SHELL:-?}"
+  inf "system : $(sw_vers -productVersion 2>/dev/null || uname -sr) · $(uname -m) · ${SHELL:-?} · $(shell_label)"
   local last; last=$(ls -1t "$DEV_LOGS"/*.log 2>/dev/null | grep -v latest | head -1)
   inf "lastrun: ${last:+$(basename "$last")}"
 
@@ -414,9 +489,9 @@ cmd_doctor() {
       else
         err "/usr/bin precedes ~/.local/bin"
         if [ "$DEV_PLATFORM" = darwin ]; then
-          err "Ensure ~/.zprofile sources devenv/shell/path.zsh (after /etc/zprofile)."
+          err "Ensure ~/$(shellwire_primary) sources devenv/shell/$DEV_F_PATH (after /etc/zprofile)."
         else
-          err "Ensure ~/.zprofile sources devenv/shell/path.zsh."
+          err "Ensure ~/$(shellwire_primary) sources devenv/shell/$DEV_F_PATH."
         fi
       fi ;;
     *) err "~/.local/bin is not on PATH at all" ;;
@@ -437,14 +512,22 @@ cmd_doctor() {
     inf "npm uninstall -g @anthropic-ai/claude-code && hash -r && claude doctor"
   fi
 
-  say "Generated shell files"
-  local f
-  for f in env path interactive; do
-    if [ -f "$DEV_SHELL/$f.zsh" ]; then ok "$f.zsh ($(wc -l < "$DEV_SHELL/$f.zsh" | tr -d ' ') lines)"
-    else warn "$f.zsh missing — run: dev install shellwiring"; fi
+  say "Generated shell files — $DEV_SHELL_KIND login"
+  local f row
+  for f in "$DEV_F_ENV" "$DEV_F_PATH" "$DEV_F_INT"; do
+    if [ -f "$DEV_SHELL/$f" ]; then ok "$f ($(wc -l < "$DEV_SHELL/$f" | tr -d ' ') lines)"
+    else warn "$f missing — run: dev install shellwiring"; fi
   done
-  for f in zshenv zprofile zshrc; do
-    grep -q '>>> devenv >>>' "$HOME/.$f" 2>/dev/null && ok ".$f wired" || warn ".$f not wired"
+  for row in $(shellwire_plan); do
+    f="${row%%:*}"
+    grep -q '>>> devenv >>>' "$HOME/$f" 2>/dev/null && ok "$f wired" || warn "$f not wired"
+  done
+  # A stale block from the other family keeps sourcing files regen_shell no
+  # longer writes. Silent until something it exported goes missing.
+  for f in $(shellwire_all_dotfiles); do
+    case "$(shellwire_plan)" in *"$f:"*) continue ;; esac
+    grep -q '>>> devenv >>>' "$HOME/$f" 2>/dev/null &&
+      warn "$f carries a devenv block but the login shell is $DEV_SHELL_KIND — stale, remove it"
   done
 
   if [ "$DEV_PLATFORM" = darwin ]; then
@@ -507,6 +590,7 @@ case "$CMD" in
   check)         log_open check;  cmd_check "$@" ;;
   plan)          log_open plan;   cmd_plan "$@" ;;
   install)       log_open install; cmd_install "$@" ;;
+  update)        log_open update;  cmd_update "$@" ;;
   clean-install) log_open clean-install; cmd_clean_install "$@" ;;
   purge)         log_open purge;  cmd_purge "$@" ;;
   doctor)        log_open doctor; cmd_doctor ;;
